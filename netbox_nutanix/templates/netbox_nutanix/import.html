@@ -1,0 +1,182 @@
+{% extends 'base/layout.html' %}
+{% load helpers %}
+
+{% block title %}Import VMs from Nutanix{% endblock %}
+
+{% block content %}
+<div class="row">
+    <div class="col-md-8">
+        <div class="card">
+            <div class="card-header">
+                <h5 class="card-title mb-0">
+                    <i class="mdi mdi-import"></i> Import VMs from {{ server }}
+                </h5>
+            </div>
+            <div class="card-body">
+                {% if existing_count > 0 %}
+                <div class="alert alert-info">
+                    <i class="mdi mdi-information"></i>
+                    <strong>{{ existing_count }} VM(s)</strong> already exist in NetBox.
+                    Check "Update existing VMs" below to sync their specs.
+                </div>
+                {% endif %}
+
+                {% if new_count > 0 %}
+                <p class="mb-3">
+                    The following <strong>{{ new_count }} VM(s)</strong> will be imported to NetBox:
+                </p>
+
+                <div class="table-responsive mb-4">
+                    <table class="table table-sm table-hover">
+                        <thead class="table-light">
+                            <tr>
+                                <th>VM Name</th>
+                                <th>Power</th>
+                                <th>vCPUs</th>
+                                <th>Memory</th>
+                                <th>Disk</th>
+                                <th>Status</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for vm in vms %}
+                            <tr{% if vm.exists_in_netbox %} class="table-secondary"{% endif %}>
+                                <td>
+                                    {{ vm.name }}
+                                    {% if vm.exists_in_netbox %}
+                                    <span class="badge bg-warning text-dark">Exists</span>
+                                    {% endif %}
+                                </td>
+                                <td>
+                                    {% if vm.power_state == 'on' %}
+                                    <span class="badge bg-success text-white">ON</span>
+                                    {% else %}
+                                    <span class="badge bg-secondary text-white">OFF</span>
+                                    {% endif %}
+                                </td>
+                                <td>{{ vm.vcpus|default:'-' }}</td>
+                                <td>{{ vm.memory_mb|default:'-' }} MB</td>
+                                <td>{{ vm.disk_mb|default:'-' }} MB</td>
+                                <td>
+                                    {% if vm.exists_in_netbox %}
+                                    <span class="text-muted">Skip</span>
+                                    {% else %}
+                                    <span class="text-success">Import</span>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+
+                <form method="post">
+                    {% csrf_token %}
+                    {{ form.selected_vms }}
+                    {{ form.nutanix_server }}
+
+                    <div class="mb-3">
+                        <label class="form-label">
+                            <strong>Target Cluster</strong> <span class="text-danger">*</span>
+                        </label>
+                        {{ form.cluster }}
+                        <small class="text-muted">
+                            Select the NetBox cluster to assign these VMs to{% if sync_cluster %} when Nutanix's cluster/host has no NetBox cluster{% endif %}.
+                        </small>
+                    </div>
+
+                    {% if existing_count > 0 %}
+                    <div class="mb-3 form-check">
+                        {{ form.update_existing }}
+                        <label class="form-check-label" for="{{ form.update_existing.id_for_label }}">
+                            <strong>{{ form.update_existing.label }}</strong>
+                        </label>
+                        <br><small class="text-muted">{{ form.update_existing.help_text }}</small>
+                    </div>
+                    {% endif %}
+
+                    <hr>
+
+                    <div class="d-flex justify-content-between">
+                        <a href="{% url 'plugins:netbox_nutanix:dashboard' %}?server={{ server }}"
+                           class="btn btn-outline-secondary">
+                            <i class="mdi mdi-arrow-left"></i> Cancel
+                        </a>
+                        <button type="submit" class="btn btn-success">
+                            <i class="mdi mdi-import"></i>
+                            {% if new_count > 0 %}Import {{ new_count }} VM(s){% else %}Process{% endif %}
+                        </button>
+                    </div>
+                </form>
+                {% else %}
+                <!-- All VMs exist - show update-only form -->
+                <div class="alert alert-info mb-3">
+                    <i class="mdi mdi-information"></i>
+                    All {{ existing_count }} selected VM(s) already exist in NetBox.
+                </div>
+
+                <form method="post">
+                    {% csrf_token %}
+                    {{ form.selected_vms }}
+                    {{ form.nutanix_server }}
+
+                    <div class="mb-3">
+                        <label class="form-label">
+                            <strong>Target Cluster</strong> <span class="text-danger">*</span>
+                        </label>
+                        {{ form.cluster }}
+                        <small class="text-muted">
+                            Select the NetBox cluster (used for any new VMs{% if sync_cluster %} that Nutanix doesn't place in a NetBox cluster{% endif %}).
+                        </small>
+                    </div>
+
+                    <div class="mb-3 form-check">
+                        {{ form.update_existing }}
+                        <label class="form-check-label" for="{{ form.update_existing.id_for_label }}">
+                            <strong>{{ form.update_existing.label }}</strong>
+                        </label>
+                        <br><small class="text-muted">{{ form.update_existing.help_text }}</small>
+                    </div>
+
+                    <hr>
+
+                    <div class="d-flex justify-content-between">
+                        <a href="{% url 'plugins:netbox_nutanix:dashboard' %}?server={{ server }}"
+                           class="btn btn-outline-secondary">
+                            <i class="mdi mdi-arrow-left"></i> Cancel
+                        </a>
+                        <button type="submit" class="btn btn-primary">
+                            <i class="mdi mdi-sync"></i> Update Existing VMs
+                        </button>
+                    </div>
+                </form>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
+    <div class="col-md-4">
+        <div class="card">
+            <div class="card-header">
+                <h5 class="card-title mb-0">
+                    <i class="mdi mdi-information"></i> Import Notes
+                </h5>
+            </div>
+            <div class="card-body">
+                <ul class="mb-0">
+                    <li><strong>New VMs</strong> are created in the selected cluster.</li>
+                    <li><strong>Update existing</strong> syncs:
+                        <ul>
+                            <li>vCPUs, Memory, Disk</li>
+                            <li>Power state → Status</li>
+                            <li>Primary IP address</li>
+                        </ul>
+                    </li>
+                    <li>Name matching uses configured mode (hostname, exact, or regex).</li>
+                    <li>IP addresses create interfaces as needed.</li>
+                </ul>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

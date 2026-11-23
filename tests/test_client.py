@@ -1,0 +1,242 @@
+"""Tests for the Prism Central v4 client (no Django required)."""
+
+import copy
+
+import pytest
+
+from netbox_nutanix.client import PrismClient, connect_and_fetch, normalize_vm
+
+CLUSTERS = {
+    "data": [
+        {"extId": "c-1", "name": "LAB-General-1", "config": {"clusterFunction": ["AOS"]}},
+        {"extId": "c-pc", "name": "PC-LAB", "config": {"clusterFunction": ["PRISM_CENTRAL"]}},
+    ],
+    "metadata": {"totalAvailableResults": 2},
+}
+
+SUBNETS = {"data": [{"extId": "s-1", "name": "subnet-Prod-VLAN-100"}], "metadata": {"totalAvailableResults": 1}}
+
+FULL_VM = {
+    "extId": "vm-1",
+    "name": "web01.example.com",
+    "description": "Example web server",
+    "powerState": "ON",
+    "numSockets": 2,
+    "numCoresPerSocket": 2,
+    "numThreadsPerCore": 1,
+    "memorySizeBytes": 8 * 1024**3,
+    "cluster": {"extId": "c-1"},
+    "host": {"extId": "h-1"},
+    "guestTools": {"guestOsVersion": "linux:64:Ubuntu-22.04"},
+    "disks": [
+        {"backingInfo": {"diskSizeBytes": 100 * 1024**3}, "diskAddress": {"busType": "SCSI", "index": 0}},
+        {"backingInfo": {"diskSizeBytes": 50 * 1024**3}, "diskAddress": {"busType": "SCSI", "index": 1}},
+    ],
+    "cdRoms": [{"diskAddress": {"busType": "IDE", "index": 0}}],
+    "nics": [
+        {
+            "nicBackingInfo": {"macAddress": "50:6B:8D:00:00:01", "isConnected": True},
+            "nicNetworkInfo": {
+                "subnet": {"extId": "s-1"},
+                "ipv4Info": {"learnedIpAddresses": [{"value": "192.0.2.10"}, {"value": "192.0.2.11"}]},
+            },
+        },
+        {
+            # newer v4 field names
+            "backingInfo": {"macAddress": "50:6b:8d:00:00:02", "isConnected": False},
+            "networkInfo": {"subnet": {"extId": "s-unknown"}},
+        },
+    ],
+}
+
+MINIMAL_VM = {"extId": "vm-2", "name": "bare", "powerState": "OFF"}
+
+
+class FakeResponse:
+    def __init__(self, status, payload):
+        self.status_code = status
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import requests
+
+            raise requests.HTTPError(f"{self.status_code} error", response=self)
+
+
+class FakeSession:
+    """Routes GETs by URL path fragment."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+        self.verify = True
+        self.auth = None
+        self.headers = {}
+
+    def get(self, url, params=None, timeout=None):
+        self.calls.append((url, dict(params or {})))
+        for fragment, handler in self.routes.items():
+            if fragment in url:
+                return handler(params or {})
+        raise AssertionError(f"unexpected url {url}")
+
+
+def static(status, payload):
+    return lambda params: FakeResponse(status, payload)
+
+
+def make_client(routes):
+    client = PrismClient("pc-lab.example.com", "user", "pw")
+    client.session = FakeSession(routes)
+    return client
+
+
+def base_routes(vms):
+    return {
+        "/vmm/v4.0/ahv/config/vms": static(200, {"data": vms, "metadata": {"totalAvailableResults": len(vms)}}),
+        "/clustermgmt/v4.0/config/clusters": static(200, CLUSTERS),
+        "/networking/v4.0/config/subnets": static(200, SUBNETS),
+    }
+
+
+def test_normalize_vm():
+    vm = normalize_vm(FULL_VM, {"c-1": "LAB-General-1"}, {"s-1": "subnet-Prod-VLAN-100"}, "pc-lab")
+    assert vm["name"] == "web01.example.com"
+    assert vm["uuid"] == "vm-1"
+    assert vm["power_state"] == "on"
+    assert vm["vcpus"] == 4
+    assert vm["memory_mb"] == 8192
+    assert vm["disk_mb"] == 150 * 1024
+    assert vm["disks"] == [{"name": "Hard disk 1", "size_mb": 102400}, {"name": "Hard disk 2", "size_mb": 51200}]
+    assert vm["cluster"] == "LAB-General-1"
+    assert vm["host"] is None
+    assert vm["datacenter"] == "pc-lab"
+    assert vm["guest_os"] == "linux:64:Ubuntu-22.04"
+    assert vm["notes"] == "Example web server"
+    assert vm["primary_ip"] == "192.0.2.10"
+    assert vm["ip_addresses"] == ["192.0.2.10", "192.0.2.11"]
+    assert vm["interfaces"][0] == {
+        "name": "eth1",
+        "mac": "50:6b:8d:00:00:01",
+        "connected": True,
+        "ip_addresses": ["192.0.2.10", "192.0.2.11"],
+        "subnet": "subnet-Prod-VLAN-100",
+    }
+    assert vm["interfaces"][1]["mac"] == "50:6b:8d:00:00:02"
+    assert vm["interfaces"][1]["connected"] is False
+    assert vm["interfaces"][1]["subnet"] is None
+
+
+def test_minimal_vm():
+    vm = normalize_vm(MINIMAL_VM, {}, {}, "pc-lab")
+    assert vm["power_state"] == "off"
+    assert vm["vcpus"] is None
+    assert vm["memory_mb"] is None
+    assert vm["disk_mb"] is None
+    assert vm["disks"] == []
+    assert vm["interfaces"] == []
+    assert vm["ip_addresses"] == []
+    assert vm["primary_ip"] is None
+    assert vm["guest_os"] is None
+    assert vm["notes"] == ""
+    assert vm["cluster"] is None
+
+
+def test_names_match_vsphere_convention():
+    vm = normalize_vm(FULL_VM, {}, {}, "pc-lab")
+    assert [i["name"] for i in vm["interfaces"]] == ["eth1", "eth2"]
+    assert [d["name"] for d in vm["disks"]] == ["Hard disk 1", "Hard disk 2"]
+
+
+def test_pagination_fetches_all_pages():
+    vms = []
+    for i in range(250):
+        v = copy.deepcopy(MINIMAL_VM)
+        v["extId"], v["name"] = f"vm-{i}", f"vm{i:03d}"
+        vms.append(v)
+
+    def paged(params):
+        page, limit = int(params["$page"]), int(params["$limit"])
+        start, end = page * limit, (page + 1) * limit
+        return FakeResponse(200, {"data": vms[start:end], "metadata": {"totalAvailableResults": 250}})
+
+    routes = base_routes([])
+    routes["/vmm/v4.0/ahv/config/vms"] = paged
+    client = make_client(routes)
+    result = client.fetch_all_vms()
+    assert len(result) == 250
+    assert len({v["name"] for v in result}) == 250
+    vm_calls = [p for u, p in client.session.calls if "/vms" in u]
+    assert [c["$page"] for c in vm_calls] == [0, 1, 2]
+    assert all(c["$limit"] == 100 for c in vm_calls)
+
+
+def test_cluster_list_excludes_prism_central():
+    client = make_client(base_routes([]))
+    assert client.fetch_clusters() == {"c-1": "LAB-General-1"}
+
+
+def test_fetch_all_vms_resolves_names():
+    client = make_client(base_routes([FULL_VM]))
+    (vm,) = client.fetch_all_vms()
+    assert vm["cluster"] == "LAB-General-1"
+    assert vm["interfaces"][0]["subnet"] == "subnet-Prod-VLAN-100"
+    assert vm["datacenter"] == "pc-lab"
+
+
+def test_lookup_403_degrades():
+    routes = base_routes([FULL_VM])
+    routes["/clustermgmt/v4.0/config/clusters"] = static(403, {"data": {"error": [{"message": "Access Denied"}]}})
+    routes["/networking/v4.0/config/subnets"] = static(403, {"data": {"error": [{"message": "Access Denied"}]}})
+    client = make_client(routes)
+    (vm,) = client.fetch_all_vms()
+    assert vm["cluster"] is None
+    assert vm["interfaces"][0]["subnet"] is None
+    assert vm["name"] == "web01.example.com"
+
+
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        (401, "Authentication failed: Invalid username or password"),
+        (403, "Access denied: account lacks permission to list VMs"),
+    ],
+)
+def test_auth_failure_message(monkeypatch, status, expected):
+    routes = base_routes([])
+    routes["/vmm/v4.0/ahv/config/vms"] = static(status, {"data": {"error": [{"message": "nope"}]}})
+    monkeypatch.setattr("netbox_nutanix.client.requests.Session", lambda: FakeSession(routes))
+    vms, error = connect_and_fetch("pc-lab.example.com", "user", "bad")
+    assert vms is None
+    assert error == expected
+
+
+def test_bad_credentials_fail_on_first_lookup(monkeypatch):
+    routes = {
+        "/clustermgmt/v4.0/config/clusters": static(401, {}),
+        "/networking/v4.0/config/subnets": static(401, {}),
+        "/vmm/v4.0/ahv/config/vms": static(401, {}),
+    }
+    session = FakeSession(routes)
+    monkeypatch.setattr("netbox_nutanix.client.requests.Session", lambda: session)
+    vms, error = connect_and_fetch("pc-lab.example.com", "user", "bad")
+    assert error == "Authentication failed: Invalid username or password"
+    assert len(session.calls) == 1
+
+
+def test_connection_error_message(monkeypatch):
+    import requests
+
+    class Boom(FakeSession):
+        def get(self, url, params=None, timeout=None):
+            raise requests.ConnectionError("no route to host")
+
+    monkeypatch.setattr("netbox_nutanix.client.requests.Session", lambda: Boom({}))
+    vms, error = connect_and_fetch("pc-lab.example.com", "user", "pw")
+    assert vms is None
+    assert error.startswith("Connection failed:")
+    assert "no route to host" in error
