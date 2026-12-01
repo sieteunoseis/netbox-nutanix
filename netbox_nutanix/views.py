@@ -7,6 +7,7 @@ import re
 from dcim.models import Device, MACAddress, Platform
 from django.conf import settings
 from django.contrib import messages
+from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.db import models
@@ -23,6 +24,12 @@ from .client import connect_and_fetch
 from .forms import NutanixConnectForm, VMImportForm
 
 logger = logging.getLogger(__name__)
+
+
+class PluginPermissionMixin(LoginRequiredMixin, PermissionRequiredMixin):
+    """Require an authenticated user holding the given NetBox permission(s)."""
+
+    permission_required = "virtualization.view_virtualmachine"
 
 
 def normalize_name(name: str, mode: str = "exact", pattern: str = None) -> str:
@@ -419,7 +426,7 @@ def resolve_credentials(server: str, form: NutanixConnectForm) -> tuple:
     return username, password
 
 
-class NutanixDashboardView(View):
+class NutanixDashboardView(PluginPermissionMixin, View):
     """Main dashboard for viewing and syncing Nutanix VMs."""
 
     template_name = "netbox_nutanix/dashboard.html"
@@ -535,7 +542,7 @@ class NutanixDashboardView(View):
         )
 
 
-class NutanixRefreshView(View):
+class NutanixRefreshView(PluginPermissionMixin, View):
     """Clear cached data for a Prism Central."""
 
     def get(self, request, server):
@@ -545,7 +552,7 @@ class NutanixRefreshView(View):
         return redirect(f"/plugins/nutanix/?server={server}")
 
 
-class NutanixSyncView(View):
+class NutanixSyncView(PluginPermissionMixin, View):
     """Async sync endpoint for htmx - connects to Nutanix and caches VMs."""
 
     def post(self, request):
@@ -593,8 +600,10 @@ class NutanixSyncView(View):
         return response
 
 
-class VMImportView(View):
+class VMImportView(PluginPermissionMixin, View):
     """Import selected VMs from Nutanix to NetBox."""
+
+    permission_required = "virtualization.add_virtualmachine"
 
     template_name = "netbox_nutanix/import.html"
 
@@ -1011,7 +1020,7 @@ class VMImportView(View):
                     vm.save()
 
 
-class VMComparisonView(View):
+class VMComparisonView(PluginPermissionMixin, View):
     """Compare Nutanix VMs with NetBox VMs."""
 
     template_name = "netbox_nutanix/compare.html"
@@ -1126,8 +1135,10 @@ class VMComparisonView(View):
         )
 
 
-class SyncDifferencesView(View):
+class SyncDifferencesView(PluginPermissionMixin, View):
     """Sync all VMs with spec differences from Nutanix to NetBox."""
+
+    permission_required = "virtualization.change_virtualmachine"
 
     def post(self, request):
         """Sync VMs that have differences between Nutanix and NetBox."""
