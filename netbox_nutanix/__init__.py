@@ -7,7 +7,7 @@ Supports multiple Prism Centrals with per-server caching and VM import to NetBox
 
 from netbox.plugins import PluginConfig
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 
 class NutanixConfig(PluginConfig):

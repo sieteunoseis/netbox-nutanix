@@ -17,6 +17,9 @@ VMS_PATH = "/api/vmm/v4.0/ahv/config/vms"
 CLUSTERS_PATH = "/api/clustermgmt/v4.0/config/clusters"
 SUBNETS_PATH = "/api/networking/v4.0/config/subnets"
 CATEGORIES_PATH = "/api/prism/v4.0/config/categories"
+# v3 fallback: VM records carry category names, readable by accounts denied the v4 category list
+V3_VMS_LIST_PATH = "/api/nutanix/v3/vms/list"
+V3_PAGE_LENGTH = 250
 
 MIB = 1024 * 1024
 
@@ -138,6 +141,12 @@ class PrismClient:
             raise PrismAPIError(response.status_code, f"{path} returned HTTP {response.status_code}")
         return response.json()
 
+    def _post(self, path: str, body: dict) -> dict:
+        response = self.session.post(f"{self.base_url}{path}", json=body, timeout=self.timeout)
+        if response.status_code >= 400:
+            raise PrismAPIError(response.status_code, f"{path} returned HTTP {response.status_code}")
+        return response.json()
+
     def _list(self, path: str) -> list:
         """Fetch every page of a v4 list endpoint."""
         items = []
@@ -195,16 +204,61 @@ class PrismClient:
             return None
         return {c.get("extId"): (c.get("key"), c.get("value")) for c in items}
 
+    def fetch_v3_vm_categories(self) -> Optional[dict]:
+        """Map VM uuid -> {key: [sorted values]} from the v3 VM list; None when unreadable.
+
+        Used when the v4 category list is forbidden. v3 VM uuids equal v4 extIds.
+        """
+        result = {}
+        offset = 0
+        try:
+            while True:
+                body = {"kind": "vm", "length": V3_PAGE_LENGTH, "offset": offset}
+                payload = self._post(V3_VMS_LIST_PATH, body)
+                entities = payload.get("entities")
+                if not isinstance(entities, list):
+                    logger.warning(f"Prism v3 VM list on {self.server} returned no entities, skipping categories")
+                    return None
+                for entity in entities:
+                    metadata = entity.get("metadata") or {}
+                    mapping = metadata.get("categories_mapping")
+                    if mapping is None:
+                        mapping = {k: [v] for k, v in (metadata.get("categories") or {}).items()}
+                    result[metadata.get("uuid")] = {k: sorted(set(v or [])) for k, v in mapping.items()}
+                offset += len(entities)
+                total = (payload.get("metadata") or {}).get("total_matches")
+                if total is not None:
+                    done = offset >= total
+                else:
+                    done = len(entities) < V3_PAGE_LENGTH
+                if not entities or done:
+                    break
+        except PrismAPIError as e:
+            if e.status == 401:
+                raise
+            logger.warning(f"Prism v3 VM categories on {self.server} unavailable, skipping category sync: {e}")
+            return None
+        return result
+
     def fetch_all_vms(self, include_categories: bool = False) -> list:
         logger.info(f"Fetching VMs from Prism Central {self.server}")
         clusters = self.fetch_clusters()
         subnets = self.fetch_subnets()
         categories = self.fetch_categories() if include_categories else None
+        v3_categories = None
+        if include_categories and categories is None:
+            v3_categories = self.fetch_v3_vm_categories()
+            if v3_categories is not None:
+                logger.info(f"Using v3 VM categories on {self.server} ({len(v3_categories)} VMs)")
         datacenter = self.server.split(".")[0]
         vms = []
         for raw in self._list(VMS_PATH):
             try:
-                vms.append(normalize_vm(raw, clusters, subnets, datacenter, categories))
+                vm = normalize_vm(raw, clusters, subnets, datacenter, categories)
+                if v3_categories is not None:
+                    # A VM absent from the v3 list stays unknown (None), never "no categories"
+                    vm["categories"] = v3_categories.get(raw.get("extId"))
+                vms.append(vm)
             except Exception as e:  # one bad VM shouldn't sink the sync
                 logger.warning(f"Error processing VM {raw.get('name', 'unknown')}: {e}")
         logger.info(f"Fetched {len(vms)} VMs from {self.server}")

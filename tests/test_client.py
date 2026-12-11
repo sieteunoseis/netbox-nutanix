@@ -4,7 +4,7 @@ import copy
 
 import pytest
 
-from netbox_nutanix.client import CATEGORIES_PATH, PrismClient, connect_and_fetch, normalize_vm
+from netbox_nutanix.client import CATEGORIES_PATH, V3_VMS_LIST_PATH, PrismClient, connect_and_fetch, normalize_vm
 
 CLUSTERS = {
     "data": [
@@ -82,6 +82,13 @@ class FakeSession:
         for fragment, handler in self.routes.items():
             if fragment in url:
                 return handler(params or {})
+        raise AssertionError(f"unexpected url {url}")
+
+    def post(self, url, json=None, timeout=None):
+        self.calls.append((url, dict(json or {})))
+        for fragment, handler in self.routes.items():
+            if fragment in url:
+                return handler(json or {})
         raise AssertionError(f"unexpected url {url}")
 
 
@@ -294,6 +301,7 @@ def test_categories_lookup_forbidden():
     raw = dict(FULL_VM, categories=[{"extId": "k1"}])
     routes = base_routes([raw])
     routes[CATEGORIES_PATH] = static(403, {"data": {"error": [{"message": "Access Denied"}]}})
+    routes[V3_VMS_LIST_PATH] = static(403, {"message_list": [{"reason": "ACCESS_DENIED"}]})
     client = make_client(routes)
     (vm,) = client.fetch_all_vms(include_categories=True)
     assert vm["categories"] is None
@@ -310,5 +318,97 @@ def test_categories_none_when_lookup_forbidden():
     raw = dict(FULL_VM, categories=[{"extId": "k1"}])
     routes = base_routes([raw])
     routes[CATEGORIES_PATH] = static(403, {"data": {"error": [{"message": "Access Denied"}]}})
+    routes[V3_VMS_LIST_PATH] = static(403, {"message_list": [{"reason": "ACCESS_DENIED"}]})
     (vm,) = make_client(routes).fetch_all_vms(include_categories=True)
     assert vm["categories"] is None
+
+
+FORBIDDEN = {"data": {"error": [{"message": "Access Denied"}]}}
+
+
+def v3_page(entities, total=None):
+    return {"entities": entities, "metadata": {"total_matches": len(entities) if total is None else total}}
+
+
+def v3_vm(uuid, mapping):
+    return {"metadata": {"uuid": uuid, "categories_mapping": mapping}}
+
+
+def v3_routes(vms, v3_handler):
+    routes = base_routes(vms)
+    routes[CATEGORIES_PATH] = static(403, FORBIDDEN)
+    routes[V3_VMS_LIST_PATH] = v3_handler
+    return routes
+
+
+def test_v3_fallback_when_v4_categories_forbidden():
+    raw = dict(FULL_VM, categories=[{"extId": "k1"}])
+    v3 = v3_page([v3_vm("vm-1", {"TeamAccessAssignment": ["TUCE"], "PPDMBackupSchedule": ["DCW_Daily_0200"]})])
+    client = make_client(v3_routes([raw], static(200, v3)))
+    (vm,) = client.fetch_all_vms(include_categories=True)
+    assert vm["categories"] == {"TeamAccessAssignment": ["TUCE"], "PPDMBackupSchedule": ["DCW_Daily_0200"]}
+
+
+def test_v3_fallback_sorts_values_and_reads_plain_categories():
+    raw = dict(FULL_VM)
+    entity = {"metadata": {"uuid": "vm-1", "categories": {"Env": "Prod"}}}
+    client = make_client(v3_routes([raw], static(200, v3_page([entity]))))
+    (vm,) = client.fetch_all_vms(include_categories=True)
+    assert vm["categories"] == {"Env": ["Prod"]}
+    entity = v3_vm("vm-1", {"COST": ["B", "A"]})
+    client = make_client(v3_routes([raw], static(200, v3_page([entity]))))
+    (vm,) = client.fetch_all_vms(include_categories=True)
+    assert vm["categories"] == {"COST": ["A", "B"]}
+
+
+def test_v3_fallback_vm_with_no_categories_is_empty():
+    client = make_client(v3_routes([FULL_VM], static(200, v3_page([v3_vm("vm-1", {})]))))
+    (vm,) = client.fetch_all_vms(include_categories=True)
+    assert vm["categories"] == {}
+
+
+def test_v3_fallback_vm_missing_from_v3_is_unknown():
+    client = make_client(v3_routes([FULL_VM], static(200, v3_page([v3_vm("other", {"Env": ["Prod"]})]))))
+    (vm,) = client.fetch_all_vms(include_categories=True)
+    assert vm["categories"] is None
+
+
+def test_v3_fallback_forbidden_leaves_categories_unknown():
+    client = make_client(v3_routes([FULL_VM], static(403, {"message_list": [{"reason": "ACCESS_DENIED"}]})))
+    (vm,) = client.fetch_all_vms(include_categories=True)
+    assert vm["categories"] is None
+    assert vm["name"] == "web01.example.com"
+
+
+def test_v3_fallback_401_fails_the_sync(monkeypatch):
+    routes = v3_routes([FULL_VM], static(401, {}))
+    monkeypatch.setattr("netbox_nutanix.client.requests.Session", lambda: FakeSession(routes))
+    vms, error = connect_and_fetch("pc-lab.example.com", "user", "pw", include_categories=True)
+    assert vms is None
+    assert error == "Authentication failed: Invalid username or password"
+
+
+def test_v3_fallback_paginates():
+    pages = {
+        0: v3_page([v3_vm("vm-0", {"Env": ["A"]})], total=2),
+        1: v3_page([v3_vm("vm-1", {"Env": ["B"]})], total=2),
+    }
+    bodies = []
+
+    def handler(body):
+        bodies.append(body)
+        return FakeResponse(200, pages[body["offset"]])
+
+    client = make_client(v3_routes([FULL_VM], handler))
+    (vm,) = client.fetch_all_vms(include_categories=True)
+    assert vm["categories"] == {"Env": ["B"]}
+    assert [b["offset"] for b in bodies] == [0, 1]
+    assert all(b["kind"] == "vm" for b in bodies)
+
+
+def test_v3_not_called_when_v4_categories_work():
+    routes = base_routes([dict(FULL_VM, categories=[{"extId": "k1"}])])
+    routes[CATEGORIES_PATH] = static(200, CATEGORIES)
+    client = make_client(routes)
+    client.fetch_all_vms(include_categories=True)
+    assert not any(V3_VMS_LIST_PATH in u for u, _ in client.session.calls)

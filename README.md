@@ -116,9 +116,10 @@ Map Nutanix category keys to NetBox VM custom fields, and optionally to tags:
   Unmapped custom fields and other tags are never touched.
 - Tags are created as needed, named `Key: Value`.
 - **Compare** shows a *Categories* row when mapped values or tags differ.
-- Categories are read from `prism/v4.0/config/categories` only when one of the settings is used. If
-  the account can't read categories, a warning is logged and mapped fields and tags are left as they
-  are. After turning the feature on, click **Connect & Sync** again so the cached VMs include categories.
+- Categories are read from `prism/v4.0/config/categories` only when one of the settings is used.
+  Many scoped roles are denied that list (HTTP 403) but can still read their VMs, so the plugin then
+  falls back to the v3 VM list (`POST /api/nutanix/v3/vms/list`), whose VM records carry category
+  names. If neither works, a warning is logged and mapped fields and tags are left as they are. After turning the feature on, click **Connect & Sync** again so the cached VMs include categories.
 - Tags longer than 100 characters are skipped. If a tag's slug is already used by a differently named
   tag (e.g. `Env: Prod` vs `Env: prod`), a short hash is added to the slug.
 
