@@ -16,6 +16,7 @@ PAGE_LIMIT = 100
 VMS_PATH = "/api/vmm/v4.0/ahv/config/vms"
 CLUSTERS_PATH = "/api/clustermgmt/v4.0/config/clusters"
 SUBNETS_PATH = "/api/networking/v4.0/config/subnets"
+CATEGORIES_PATH = "/api/prism/v4.0/config/categories"
 
 MIB = 1024 * 1024
 
@@ -36,7 +37,18 @@ def _bytes_to_mb(value) -> Optional[int]:
     return round(value / MIB) if value else None
 
 
-def normalize_vm(vm: dict, clusters: dict, subnets: dict, datacenter: str) -> dict:
+def resolve_categories(refs, categories: dict) -> dict:
+    """Turn a VM's category refs into {key: [sorted values]}; unknown refs are ignored."""
+    resolved = {}
+    for ref in refs or []:
+        pair = categories.get(_ref_id(ref))
+        if pair:
+            key, value = pair
+            resolved.setdefault(key, set()).add(value)
+    return {key: sorted(values) for key, values in resolved.items()}
+
+
+def normalize_vm(vm: dict, clusters: dict, subnets: dict, datacenter: str, categories: dict = None) -> dict:
     """Convert a v4 VM object to the plugin's normalized VM dict.
 
     Interfaces are named eth1..N and disks "Hard disk 1..N" (API order) to match the
@@ -93,6 +105,7 @@ def normalize_vm(vm: dict, clusters: dict, subnets: dict, datacenter: str) -> di
         "ip_addresses": ip_addresses,
         "primary_ip": ip_addresses[0] if ip_addresses else None,
         "interfaces": interfaces,
+        "categories": resolve_categories(vm.get("categories"), categories or {}),
     }
 
 
@@ -166,15 +179,20 @@ class PrismClient:
     def fetch_subnets(self) -> dict:
         return {s.get("extId"): s.get("name") for s in self._lookup(SUBNETS_PATH)}
 
-    def fetch_all_vms(self) -> list:
+    def fetch_categories(self) -> dict:
+        """Map category extId -> (key, value)."""
+        return {c.get("extId"): (c.get("key"), c.get("value")) for c in self._lookup(CATEGORIES_PATH)}
+
+    def fetch_all_vms(self, include_categories: bool = False) -> list:
         logger.info(f"Fetching VMs from Prism Central {self.server}")
         clusters = self.fetch_clusters()
         subnets = self.fetch_subnets()
+        categories = self.fetch_categories() if include_categories else {}
         datacenter = self.server.split(".")[0]
         vms = []
         for raw in self._list(VMS_PATH):
             try:
-                vms.append(normalize_vm(raw, clusters, subnets, datacenter))
+                vms.append(normalize_vm(raw, clusters, subnets, datacenter, categories))
             except Exception as e:  # one bad VM shouldn't sink the sync
                 logger.warning(f"Error processing VM {raw.get('name', 'unknown')}: {e}")
         logger.info(f"Fetched {len(vms)} VMs from {self.server}")
@@ -182,12 +200,18 @@ class PrismClient:
 
 
 def connect_and_fetch(
-    server: str, username: str, password: str, verify_ssl: bool = False, port: int = 9440, timeout: int = 60
+    server: str,
+    username: str,
+    password: str,
+    verify_ssl: bool = False,
+    port: int = 9440,
+    timeout: int = 60,
+    include_categories: bool = False,
 ) -> tuple[Optional[list], Optional[str]]:
     """Fetch all VMs from a Prism Central. Returns (vms, None) or (None, error message)."""
     client = PrismClient(server, username, password, verify_ssl=verify_ssl, port=port, timeout=timeout)
     try:
-        return client.fetch_all_vms(), None
+        return client.fetch_all_vms(include_categories=include_categories), None
     except PrismAPIError as e:
         logger.error(f"Prism Central {server} error: {e}")
         if e.status == 401:

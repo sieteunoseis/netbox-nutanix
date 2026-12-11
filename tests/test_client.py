@@ -4,7 +4,7 @@ import copy
 
 import pytest
 
-from netbox_nutanix.client import PrismClient, connect_and_fetch, normalize_vm
+from netbox_nutanix.client import CATEGORIES_PATH, PrismClient, connect_and_fetch, normalize_vm
 
 CLUSTERS = {
     "data": [
@@ -240,3 +240,60 @@ def test_connection_error_message(monkeypatch):
     assert vms is None
     assert error.startswith("Connection failed:")
     assert "no route to host" in error
+
+
+CATEGORY_LOOKUP = {
+    "k1": ("Environment", "Prod"),
+    "k2": ("COST_Type", "B"),
+    "k3": ("COST_Type", "A"),
+}
+
+CATEGORIES = {
+    "data": [
+        {"extId": "k1", "key": "Environment", "value": "Prod"},
+        {"extId": "k2", "key": "COST_Type", "value": "B"},
+    ],
+    "metadata": {"totalAvailableResults": 2},
+}
+
+
+def test_normalize_vm_categories():
+    raw = dict(MINIMAL_VM, categories=[{"extId": "k1"}, {"extId": "k2"}, {"extId": "k3"}])
+    vm = normalize_vm(raw, {}, {}, "pc-lab", CATEGORY_LOOKUP)
+    assert vm["categories"] == {"Environment": ["Prod"], "COST_Type": ["A", "B"]}
+
+
+def test_unknown_category_ref_ignored():
+    raw = dict(MINIMAL_VM, categories=[{"extId": "gone"}])
+    assert normalize_vm(raw, {}, {}, "pc-lab", {})["categories"] == {}
+
+
+def test_normalize_vm_no_categories_key():
+    assert normalize_vm(FULL_VM, {}, {}, "pc-lab")["categories"] == {}
+
+
+def test_fetch_all_vms_skips_categories_by_default():
+    routes = base_routes([FULL_VM])
+    routes[CATEGORIES_PATH] = static(200, CATEGORIES)
+    client = make_client(routes)
+    client.fetch_all_vms()
+    assert not any(CATEGORIES_PATH in u for u, _ in client.session.calls)
+
+
+def test_fetch_all_vms_with_categories():
+    raw = dict(FULL_VM, categories=[{"extId": "k1"}, {"extId": "k2"}])
+    routes = base_routes([raw])
+    routes[CATEGORIES_PATH] = static(200, CATEGORIES)
+    client = make_client(routes)
+    (vm,) = client.fetch_all_vms(include_categories=True)
+    assert vm["categories"] == {"Environment": ["Prod"], "COST_Type": ["B"]}
+
+
+def test_categories_lookup_forbidden():
+    raw = dict(FULL_VM, categories=[{"extId": "k1"}])
+    routes = base_routes([raw])
+    routes[CATEGORIES_PATH] = static(403, {"data": {"error": [{"message": "Access Denied"}]}})
+    client = make_client(routes)
+    (vm,) = client.fetch_all_vms(include_categories=True)
+    assert vm["categories"] == {}
+    assert vm["name"] == "web01.example.com"
