@@ -186,6 +186,14 @@
                                 <td style="white-space: pre-wrap;">{{ vm.netbox.comments|default:'-'|truncatechars:200 }}</td>
                             </tr>
                             {% endif %}
+                            {% if vm.diffs.categories %}
+                            <tr>
+                                <td><strong>{{ vm.name }}</strong></td>
+                                <td>Categories</td>
+                                <td>{{ vm.nutanix_categories }}</td>
+                                <td>{{ vm.netbox.categories }}</td>
+                            </tr>
+                            {% endif %}
                             {% endif %}
                             {% endfor %}
                         </tbody>

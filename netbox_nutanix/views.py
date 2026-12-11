@@ -13,6 +13,7 @@ from django.core.cache import cache
 from django.db import models
 from django.shortcuts import redirect, render
 from django.utils import timezone
+from django.utils.text import slugify
 from django.views.generic import View
 from extras.models import CustomField, Tag
 from ipam.models import VRF, IPAddress, Prefix
@@ -20,6 +21,14 @@ from netaddr import IPNetwork
 from tenancy.models import Tenant
 from virtualization.models import Cluster, ClusterType, VirtualDisk, VirtualMachine, VMInterface
 
+from .categories import (
+    SUPPORTED_CF_TYPES,
+    CategoryField,
+    categories_differ,
+    desired_cf_values,
+    desired_tag_names,
+    stale_tag_names,
+)
 from .client import connect_and_fetch
 from .forms import NutanixConnectForm, VMImportForm
 
@@ -87,6 +96,8 @@ def get_import_config() -> dict:
         "sync_cluster": config.get("sync_cluster", False),
         "auto_create_clusters": config.get("auto_create_clusters", False),
         "auto_create_cluster_type": config.get("auto_create_cluster_type", ""),
+        "category_custom_fields": config.get("category_custom_fields") or {},
+        "category_tags": list(config.get("category_tags") or []),
     }
 
 
@@ -137,6 +148,98 @@ def apply_guest_os(vm: VirtualMachine, guest_os: str, cf_name: str | None) -> No
         vm.custom_field_data[cf_name] = guest_os
 
 
+def categories_enabled(import_config: dict) -> bool:
+    return bool(import_config.get("category_custom_fields") or import_config.get("category_tags"))
+
+
+def get_category_fields(import_config: dict) -> list[CategoryField]:
+    """
+    Resolve category_custom_fields to VirtualMachine custom fields.
+
+    Mappings to a missing custom field, or one whose type can't hold a category
+    value, are dropped with a warning instead of failing every VM's full_clean().
+    """
+    mapping = import_config.get("category_custom_fields") or {}
+    if not mapping:
+        return []
+    vm_ct = ContentType.objects.get_for_model(VirtualMachine)
+    custom_fields = {
+        cf.name: cf
+        for cf in CustomField.objects.filter(name__in=mapping.values(), object_types=vm_ct).select_related(
+            "choice_set"
+        )
+    }
+    fields = []
+    for key, cf_name in mapping.items():
+        cf = custom_fields.get(cf_name)
+        if not cf:
+            logger.warning(f"category_custom_fields: '{cf_name}' is not a Virtual Machine custom field in NetBox")
+            continue
+        if cf.type not in SUPPORTED_CF_TYPES:
+            logger.warning(f"category_custom_fields: '{cf_name}' is a {cf.type} field; only text/select fields are supported")
+            continue
+        choices = None
+        if cf.type in ("select", "multiselect"):
+            choices = frozenset(value for value, _label in cf.choices)
+        fields.append(CategoryField(key, cf_name, cf.type, choices))
+    return fields
+
+
+def apply_categories(vm: VirtualMachine, vm_data: dict, fields: list[CategoryField]) -> None:
+    """Write mapped Nutanix categories into the VM's custom fields (call before full_clean())."""
+    for cf_name, value in desired_cf_values(vm_data.get("categories") or {}, fields).items():
+        vm.custom_field_data[cf_name] = value
+
+
+def apply_category_tags(vm: VirtualMachine, vm_data: dict, tag_keys: list[str]) -> None:
+    """Add 'Key: Value' tags for mapped category keys and drop ones Nutanix no longer reports (call after save())."""
+    if not tag_keys:
+        return
+    categories = vm_data.get("categories") or {}
+    for name in sorted(desired_tag_names(categories, tag_keys)):
+        tag = Tag.objects.filter(name=name).first()
+        if not tag:
+            tag, _ = Tag.objects.get_or_create(slug=slugify(name.replace(": ", "-")), defaults={"name": name})
+        vm.tags.add(tag)
+    current = set(vm.tags.values_list("name", flat=True))
+    stale = stale_tag_names(current, categories, tag_keys)
+    if stale:
+        vm.tags.remove(*Tag.objects.filter(name__in=stale))
+
+
+def vm_categories_differ(vc_vm: dict, nb_vm: VirtualMachine, fields: list, tag_keys: list) -> bool:
+    if not fields and not tag_keys:
+        return False
+    return categories_differ(
+        vc_vm.get("categories") or {},
+        fields,
+        nb_vm.custom_field_data or {},
+        tag_keys,
+        {tag.name for tag in nb_vm.tags.all()},
+    )
+
+
+def _display_value(value) -> str:
+    if isinstance(value, list):
+        return ", ".join(value)
+    return value or "-"
+
+
+def nutanix_categories_display(vc_vm: dict, fields: list, tag_keys: list) -> str:
+    categories = vc_vm.get("categories") or {}
+    keys = sorted({f.key for f in fields} | set(tag_keys))
+    return "; ".join(f"{key}={', '.join(categories[key])}" for key in keys if categories.get(key)) or "-"
+
+
+def netbox_categories_display(nb_vm: VirtualMachine, fields: list, tag_keys: list) -> str:
+    cf_data = nb_vm.custom_field_data or {}
+    parts = [f"{f.key}={_display_value(cf_data.get(f.cf_name))}" for f in fields]
+    parts += sorted(
+        f"tag {tag.name}" for tag in nb_vm.tags.all() if any(tag.name.startswith(f"{key}: ") for key in tag_keys)
+    )
+    return "; ".join(parts) or "-"
+
+
 def netbox_primary_ip_hosts(vm: VirtualMachine) -> set:
     """Host addresses (no mask) of a NetBox VM's primary IPv4/IPv6."""
     hosts = set()
@@ -175,7 +278,12 @@ def cluster_differs(vc_vm: dict, nb_vm: VirtualMachine) -> bool:
 
 
 def get_vm_differences(
-    vc_vm: dict, nb_vm: VirtualMachine, sync_notes: bool = False, sync_cluster: bool = False
+    vc_vm: dict,
+    nb_vm: VirtualMachine,
+    sync_notes: bool = False,
+    sync_cluster: bool = False,
+    category_fields: list = None,
+    tag_keys: list = None,
 ) -> dict:
     """
     Per-field differences between a Nutanix VM and its matching NetBox VM.
@@ -191,6 +299,7 @@ def get_vm_differences(
         "primary_ip": primary_ip_differs(vc_vm, nb_vm),
         "notes": sync_notes and notes_differ(vc_vm, nb_vm),
         "cluster": sync_cluster and cluster_differs(vc_vm, nb_vm),
+        "categories": vm_categories_differ(vc_vm, nb_vm, category_fields or [], tag_keys or []),
     }
 
 
@@ -505,7 +614,14 @@ class NutanixDashboardView(PluginPermissionMixin, View):
             verify_ssl = form.cleaned_data.get("verify_ssl", False)
 
             # Connect and fetch VMs
-            vms, error = connect_and_fetch(server, username, password, verify_ssl, **get_connection_config())
+            vms, error = connect_and_fetch(
+                server,
+                username,
+                password,
+                verify_ssl,
+                include_categories=categories_enabled(get_import_config()),
+                **get_connection_config(),
+            )
 
             if error:
                 messages.error(request, error)
@@ -573,7 +689,14 @@ class NutanixSyncView(PluginPermissionMixin, View):
         verify_ssl = form.cleaned_data.get("verify_ssl", False)
 
         # Connect and fetch VMs
-        vms, error = connect_and_fetch(server, username, password, verify_ssl, **get_connection_config())
+        vms, error = connect_and_fetch(
+                server,
+                username,
+                password,
+                verify_ssl,
+                include_categories=categories_enabled(get_import_config()),
+                **get_connection_config(),
+            )
 
         if error:
             return HttpResponse(
@@ -733,6 +856,8 @@ class VMImportView(PluginPermissionMixin, View):
 
         default_vrf, default_tenant = get_default_vrf_and_tenant(import_config)
         guest_os_cf = get_guest_os_custom_field(import_config)
+        category_fields = get_category_fields(import_config)
+        category_tag_keys = import_config["category_tags"]
         sync_cluster = import_config["sync_cluster"]
         cluster_resolver = ClusterResolver(import_config)
 
@@ -817,6 +942,7 @@ class VMImportView(PluginPermissionMixin, View):
                             existing_vm.comments = vm_data["notes"].strip()
 
                         apply_guest_os(existing_vm, vm_data.get("guest_os"), guest_os_cf)
+                        apply_categories(existing_vm, vm_data, category_fields)
 
                         existing_vm.full_clean()
                         existing_vm.save()
@@ -824,6 +950,7 @@ class VMImportView(PluginPermissionMixin, View):
                         # Add tag if configured
                         if default_tag:
                             existing_vm.tags.add(default_tag)
+                        apply_category_tags(existing_vm, vm_data, category_tag_keys)
 
                         updated += 1
                     except Exception as e:
@@ -862,6 +989,7 @@ class VMImportView(PluginPermissionMixin, View):
                     or f"Imported from Nutanix {server} on {timezone.now().strftime('%Y-%m-%d %H:%M')}",
                 )
                 apply_guest_os(vm, vm_data.get("guest_os"), guest_os_cf)
+                apply_categories(vm, vm_data, category_fields)
                 vm.full_clean()
                 vm.save()
                 existing_vm_map[vm_normalized] = vm
@@ -869,6 +997,7 @@ class VMImportView(PluginPermissionMixin, View):
                 # Add tag if configured
                 if default_tag:
                     vm.tags.add(default_tag)
+                apply_category_tags(vm, vm_data, category_tag_keys)
 
                 # Sync interfaces (IP, MAC, connected status) if available
                 if vm_data.get("interfaces") or vm_data.get("primary_ip"):
@@ -1034,6 +1163,8 @@ class VMComparisonView(PluginPermissionMixin, View):
         compare_config = get_import_config()
         sync_notes = compare_config["sync_vm_notes"]
         sync_cluster = compare_config["sync_cluster"]
+        category_fields = get_category_fields(compare_config)
+        category_tag_keys = compare_config["category_tags"]
 
         # Get Nutanix VMs from cache
         cached_data = get_cached_data(server) if server else None
@@ -1051,6 +1182,8 @@ class VMComparisonView(PluginPermissionMixin, View):
         # VMware/other VM in NetBox would be listed as "Only in NetBox".
         nutanix_clusters = {vm.get("cluster") for vm in nutanix_vms if vm.get("cluster")}
         netbox_vms = VirtualMachine.objects.select_related("cluster", "primary_ip4", "primary_ip6")
+        if category_tag_keys:
+            netbox_vms = netbox_vms.prefetch_related("tags")
         netbox_scoped = netbox_vms.filter(cluster__name__in=nutanix_clusters)
         netbox_normalized_map = {}  # normalized -> vm_object
         for vm in netbox_vms:
@@ -1090,9 +1223,19 @@ class VMComparisonView(PluginPermissionMixin, View):
                     "primary_ip": ", ".join(sorted(netbox_primary_ip_hosts(nb_vm))) if nb_vm else None,
                     "comments": nb_vm.comments if nb_vm else None,
                     "cluster": nb_vm.cluster.name if nb_vm and nb_vm.cluster_id else None,
+                    "categories": (
+                        netbox_categories_display(nb_vm, category_fields, category_tag_keys) if nb_vm else None
+                    ),
                 },
                 "nutanix_cluster": nutanix_cluster_name(vc_vm),
-                "diffs": get_vm_differences(vc_vm, nb_vm, sync_notes, sync_cluster) if nb_vm else {},
+                "nutanix_categories": nutanix_categories_display(vc_vm, category_fields, category_tag_keys),
+                "diffs": (
+                    get_vm_differences(
+                        vc_vm, nb_vm, sync_notes, sync_cluster, category_fields, category_tag_keys
+                    )
+                    if nb_vm
+                    else {}
+                ),
             }
             diff["has_differences"] = any(diff["diffs"].values())
 
@@ -1164,6 +1307,8 @@ class SyncDifferencesView(PluginPermissionMixin, View):
         default_tag_slug = import_config["default_tag"]
         default_vrf, default_tenant = get_default_vrf_and_tenant(import_config)
         guest_os_cf = get_guest_os_custom_field(import_config)
+        category_fields = get_category_fields(import_config)
+        category_tag_keys = import_config["category_tags"]
         sync_cluster = import_config["sync_cluster"]
         cluster_resolver = ClusterResolver(import_config)
 
@@ -1182,7 +1327,7 @@ class SyncDifferencesView(PluginPermissionMixin, View):
             nutanix_normalized_map[normalized] = vm
 
         netbox_normalized_map = {}
-        for vm in VirtualMachine.objects.select_related("cluster", "primary_ip4", "primary_ip6"):
+        for vm in VirtualMachine.objects.select_related("cluster", "primary_ip4", "primary_ip6").prefetch_related("tags"):
             normalized = normalize_name(vm.name, match_mode, match_pattern)
             netbox_normalized_map[normalized] = vm
 
@@ -1199,7 +1344,9 @@ class SyncDifferencesView(PluginPermissionMixin, View):
             if not vc_vm or not nb_vm:
                 continue
 
-            diffs = get_vm_differences(vc_vm, nb_vm, import_config["sync_vm_notes"], sync_cluster)
+            diffs = get_vm_differences(
+                vc_vm, nb_vm, import_config["sync_vm_notes"], sync_cluster, category_fields, category_tag_keys
+            )
             if not any(diffs.values()):
                 continue
 
@@ -1229,6 +1376,7 @@ class SyncDifferencesView(PluginPermissionMixin, View):
                     nb_vm.comments = vc_vm["notes"].strip()
 
                 apply_guest_os(nb_vm, vc_vm.get("guest_os"), guest_os_cf)
+                apply_categories(nb_vm, vc_vm, category_fields)
 
                 nb_vm.full_clean()
                 nb_vm.save()
@@ -1240,6 +1388,7 @@ class SyncDifferencesView(PluginPermissionMixin, View):
                 # Add tag if configured
                 if default_tag:
                     nb_vm.tags.add(default_tag)
+                apply_category_tags(nb_vm, vc_vm, category_tag_keys)
 
                 updated += 1
             except Exception as e:
