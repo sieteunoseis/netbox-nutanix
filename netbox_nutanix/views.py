@@ -165,9 +165,7 @@ def get_category_fields(import_config: dict) -> list[CategoryField]:
     vm_ct = ContentType.objects.get_for_model(VirtualMachine)
     custom_fields = {
         cf.name: cf
-        for cf in CustomField.objects.filter(name__in=mapping.values(), object_types=vm_ct).select_related(
-            "choice_set"
-        )
+        for cf in CustomField.objects.filter(name__in=mapping.values(), object_types=vm_ct).select_related("choice_set")
     }
     fields = []
     for key, cf_name in mapping.items():
@@ -176,7 +174,9 @@ def get_category_fields(import_config: dict) -> list[CategoryField]:
             logger.warning(f"category_custom_fields: '{cf_name}' is not a Virtual Machine custom field in NetBox")
             continue
         if cf.type not in SUPPORTED_CF_TYPES:
-            logger.warning(f"category_custom_fields: '{cf_name}' is a {cf.type} field; only text/select fields are supported")
+            logger.warning(
+                f"category_custom_fields: '{cf_name}' is a {cf.type} field; only text/select fields are supported"
+            )
             continue
         choices = None
         if cf.type in ("select", "multiselect"):
@@ -690,13 +690,13 @@ class NutanixSyncView(PluginPermissionMixin, View):
 
         # Connect and fetch VMs
         vms, error = connect_and_fetch(
-                server,
-                username,
-                password,
-                verify_ssl,
-                include_categories=categories_enabled(get_import_config()),
-                **get_connection_config(),
-            )
+            server,
+            username,
+            password,
+            verify_ssl,
+            include_categories=categories_enabled(get_import_config()),
+            **get_connection_config(),
+        )
 
         if error:
             return HttpResponse(
@@ -1230,9 +1230,7 @@ class VMComparisonView(PluginPermissionMixin, View):
                 "nutanix_cluster": nutanix_cluster_name(vc_vm),
                 "nutanix_categories": nutanix_categories_display(vc_vm, category_fields, category_tag_keys),
                 "diffs": (
-                    get_vm_differences(
-                        vc_vm, nb_vm, sync_notes, sync_cluster, category_fields, category_tag_keys
-                    )
+                    get_vm_differences(vc_vm, nb_vm, sync_notes, sync_cluster, category_fields, category_tag_keys)
                     if nb_vm
                     else {}
                 ),
@@ -1327,7 +1325,9 @@ class SyncDifferencesView(PluginPermissionMixin, View):
             nutanix_normalized_map[normalized] = vm
 
         netbox_normalized_map = {}
-        for vm in VirtualMachine.objects.select_related("cluster", "primary_ip4", "primary_ip6").prefetch_related("tags"):
+        for vm in VirtualMachine.objects.select_related("cluster", "primary_ip4", "primary_ip6").prefetch_related(
+            "tags"
+        ):
             normalized = normalize_name(vm.name, match_mode, match_pattern)
             netbox_normalized_map[normalized] = vm
 

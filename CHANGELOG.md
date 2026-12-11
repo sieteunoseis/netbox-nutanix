@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+### Added
+- Nutanix Categories mapping (#1): `category_custom_fields` copies category values into VM custom fields (text, long text, selection, multiple selection) and `category_tags` turns category keys into `Key: Value` tags, on import, update and Sync All Differences. Compare shows a *Categories* row when they differ. Categories are only fetched when one of the settings is used.
+
+### Changed
+- `min_version` bumped to 4.7.7.
+
 ## [0.1.1] - 2026-12-01
 
 ### Security

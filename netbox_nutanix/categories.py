@@ -36,7 +36,9 @@ def cf_value(values: list, field: CategoryField):
         return list(values)
     if field.cf_type == "select":
         if len(values) > 1:
-            logger.warning(f"Category {field.key} has several values {values}; select field {field.cf_name} keeps the first")
+            logger.warning(
+                f"Category {field.key} has several values {values}; select field {field.cf_name} keeps the first"
+            )
         return values[0]
     return ", ".join(values)
 

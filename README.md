@@ -66,6 +66,8 @@ PLUGINS_CONFIG = {
         "sync_cluster": False,
         "auto_create_clusters": False,
         "auto_create_cluster_type": "",
+        "category_custom_fields": {},  # Nutanix category key -> VM custom field name
+        "category_tags": [],          # category keys whose values also become "Key: Value" tags
     }
 }
 ```
@@ -89,6 +91,33 @@ is allowed to; otherwise those columns are left blank and the sync still works.
 - **Disks**: one `VirtualDisk` per disk, named `Hard disk 1..N` (CD-ROMs are skipped).
 - **Guest OS**: only reported for VMs running Nutanix Guest Tools.
 - **Cluster** (with `sync_cluster`): the NetBox cluster with the same name as the Nutanix cluster.
+- **Categories** (with `category_custom_fields` / `category_tags`): see below.
+
+### Nutanix Categories
+
+Map Nutanix category keys to NetBox VM custom fields, and optionally to tags:
+
+```python
+"category_custom_fields": {
+    "Environment": "environment",   # Nutanix key -> VirtualMachine custom field name
+    "COST_Entite": "cost_entity",
+},
+"category_tags": ["Environment"],   # these keys also become tags like "Environment: Prod"
+```
+
+- Create the custom fields yourself (Virtual Machine object type); the plugin never creates them.
+  Supported types: **text**, **long text**, **selection** and **multiple selection**. Other types,
+  and names that don't exist, are skipped with a warning in the log.
+- A key with several values on a VM is written comma-separated to text fields, as a list to
+  multiple-selection fields, and as the first value to selection fields. Values that aren't
+  choices of a selection field are skipped.
+- Nutanix is the source of truth for mapped keys only: when a key disappears from a VM, its custom
+  field is cleared and its `Key: …` tags are removed on the next update or **Sync All Differences**.
+  Unmapped custom fields and other tags are never touched.
+- Tags are created as needed, named `Key: Value`.
+- **Compare** shows a *Categories* row when mapped values or tags differ.
+- Categories are read from `prism/v4.0/config/categories` only when one of the settings is used. If
+  the account can't read categories, a warning is logged and VMs sync without them.
 
 The `eth1` and `Hard disk N` names are the same ones netbox-vcenter-server uses, so VMs moved from
 VMware to Nutanix keep their existing interfaces and disks when updated.
