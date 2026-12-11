@@ -97,3 +97,26 @@ def test_categories_differ_empty_cf_matches_absent_key():
     assert not categories_differ({}, [env], {}, [], set())
     assert not categories_differ({}, [env], {"environment": None}, [], set())
     assert categories_differ({}, [env], {"environment": "Prod"}, [], set())
+
+
+def test_unknown_categories_change_nothing():
+    env = CategoryField("Environment", "environment", "text")
+    assert desired_cf_values(None, [env]) == {}
+    assert desired_tag_names(None, ["Environment"]) == set()
+    assert stale_tag_names({"Environment: Prod"}, None, ["Environment"]) == set()
+    assert not categories_differ(None, [env], {"environment": "Prod"}, ["Environment"], {"Environment: Prod"})
+
+
+def test_tag_name_too_long_skipped():
+    assert desired_tag_names({"K": ["x" * 120]}, ["K"]) == set()
+    assert desired_tag_names({"K": ["x" * 97]}, ["K"]) == {"K: " + "x" * 97}
+
+
+def test_fallback_slug_unique_and_bounded():
+    from netbox_nutanix.categories import fallback_slug
+
+    a = fallback_slug("environment-prod", "Environment: Prod")
+    b = fallback_slug("environment-prod", "Environment: prod")
+    assert a != b
+    assert a.startswith("environment-prod-")
+    assert len(fallback_slug("x" * 100, "K: " + "x" * 97)) <= 100

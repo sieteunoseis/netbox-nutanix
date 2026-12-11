@@ -27,6 +27,7 @@ from .categories import (
     categories_differ,
     desired_cf_values,
     desired_tag_names,
+    fallback_slug,
     stale_tag_names,
 )
 from .client import connect_and_fetch
@@ -187,19 +188,23 @@ def get_category_fields(import_config: dict) -> list[CategoryField]:
 
 def apply_categories(vm: VirtualMachine, vm_data: dict, fields: list[CategoryField]) -> None:
     """Write mapped Nutanix categories into the VM's custom fields (call before full_clean())."""
-    for cf_name, value in desired_cf_values(vm_data.get("categories") or {}, fields).items():
+    for cf_name, value in desired_cf_values(vm_data.get("categories"), fields).items():
         vm.custom_field_data[cf_name] = value
 
 
 def apply_category_tags(vm: VirtualMachine, vm_data: dict, tag_keys: list[str]) -> None:
     """Add 'Key: Value' tags for mapped category keys and drop ones Nutanix no longer reports (call after save())."""
-    if not tag_keys:
+    categories = vm_data.get("categories")
+    if not tag_keys or categories is None:
         return
-    categories = vm_data.get("categories") or {}
     for name in sorted(desired_tag_names(categories, tag_keys)):
         tag = Tag.objects.filter(name=name).first()
         if not tag:
-            tag, _ = Tag.objects.get_or_create(slug=slugify(name.replace(": ", "-")), defaults={"name": name})
+            slug = slugify(name.replace(": ", "-"))[:100]
+            if not slug or Tag.objects.filter(slug=slug).exists():
+                # e.g. "Env: Prod" vs "Env: prod", or a non-ASCII value: keep tags distinct
+                slug = fallback_slug(slug or "category", name)
+            tag = Tag.objects.create(name=name, slug=slug)
         vm.tags.add(tag)
     current = set(vm.tags.values_list("name", flat=True))
     stale = stale_tag_names(current, categories, tag_keys)
@@ -208,14 +213,14 @@ def apply_category_tags(vm: VirtualMachine, vm_data: dict, tag_keys: list[str]) 
 
 
 def vm_categories_differ(vc_vm: dict, nb_vm: VirtualMachine, fields: list, tag_keys: list) -> bool:
-    if not fields and not tag_keys:
+    if (not fields and not tag_keys) or vc_vm.get("categories") is None:
         return False
     return categories_differ(
-        vc_vm.get("categories") or {},
+        vc_vm.get("categories"),
         fields,
         nb_vm.custom_field_data or {},
         tag_keys,
-        {tag.name for tag in nb_vm.tags.all()},
+        {tag.name for tag in nb_vm.tags.all()} if tag_keys else set(),
     )
 
 
@@ -232,11 +237,14 @@ def nutanix_categories_display(vc_vm: dict, fields: list, tag_keys: list) -> str
 
 
 def netbox_categories_display(nb_vm: VirtualMachine, fields: list, tag_keys: list) -> str:
+    if not fields and not tag_keys:
+        return "-"
     cf_data = nb_vm.custom_field_data or {}
     parts = [f"{f.key}={_display_value(cf_data.get(f.cf_name))}" for f in fields]
-    parts += sorted(
-        f"tag {tag.name}" for tag in nb_vm.tags.all() if any(tag.name.startswith(f"{key}: ") for key in tag_keys)
-    )
+    if tag_keys:
+        parts += sorted(
+            f"tag {tag.name}" for tag in nb_vm.tags.all() if any(tag.name.startswith(f"{key}: ") for key in tag_keys)
+        )
     return "; ".join(parts) or "-"
 
 

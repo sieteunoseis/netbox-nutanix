@@ -269,7 +269,8 @@ def test_unknown_category_ref_ignored():
 
 
 def test_normalize_vm_no_categories_key():
-    assert normalize_vm(FULL_VM, {}, {}, "pc-lab")["categories"] == {}
+    assert normalize_vm(FULL_VM, {}, {}, "pc-lab", {})["categories"] == {}
+    assert normalize_vm(FULL_VM, {}, {}, "pc-lab")["categories"] is None
 
 
 def test_fetch_all_vms_skips_categories_by_default():
@@ -295,5 +296,19 @@ def test_categories_lookup_forbidden():
     routes[CATEGORIES_PATH] = static(403, {"data": {"error": [{"message": "Access Denied"}]}})
     client = make_client(routes)
     (vm,) = client.fetch_all_vms(include_categories=True)
-    assert vm["categories"] == {}
+    assert vm["categories"] is None
     assert vm["name"] == "web01.example.com"
+
+
+def test_categories_none_when_not_fetched():
+    client = make_client(base_routes([FULL_VM]))
+    (vm,) = client.fetch_all_vms()
+    assert vm["categories"] is None
+
+
+def test_categories_none_when_lookup_forbidden():
+    raw = dict(FULL_VM, categories=[{"extId": "k1"}])
+    routes = base_routes([raw])
+    routes[CATEGORIES_PATH] = static(403, {"data": {"error": [{"message": "Access Denied"}]}})
+    (vm,) = make_client(routes).fetch_all_vms(include_categories=True)
+    assert vm["categories"] is None

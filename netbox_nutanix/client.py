@@ -105,7 +105,8 @@ def normalize_vm(vm: dict, clusters: dict, subnets: dict, datacenter: str, categ
         "ip_addresses": ip_addresses,
         "primary_ip": ip_addresses[0] if ip_addresses else None,
         "interfaces": interfaces,
-        "categories": resolve_categories(vm.get("categories"), categories or {}),
+        # None = categories unknown (not fetched / not readable), so nothing gets cleared
+        "categories": None if categories is None else resolve_categories(vm.get("categories"), categories),
     }
 
 
@@ -179,15 +180,26 @@ class PrismClient:
     def fetch_subnets(self) -> dict:
         return {s.get("extId"): s.get("name") for s in self._lookup(SUBNETS_PATH)}
 
-    def fetch_categories(self) -> dict:
-        """Map category extId -> (key, value)."""
-        return {c.get("extId"): (c.get("key"), c.get("value")) for c in self._lookup(CATEGORIES_PATH)}
+    def fetch_categories(self) -> Optional[dict]:
+        """Map category extId -> (key, value); None when categories can't be read.
+
+        Unlike other lookups, a failure must not look like "no categories", or every
+        mapped custom field and tag would be cleared on the next update.
+        """
+        try:
+            items = self._list(CATEGORIES_PATH)
+        except PrismAPIError as e:
+            if e.status == 401:
+                raise
+            logger.warning(f"Prism categories on {self.server} unavailable, skipping category sync: {e}")
+            return None
+        return {c.get("extId"): (c.get("key"), c.get("value")) for c in items}
 
     def fetch_all_vms(self, include_categories: bool = False) -> list:
         logger.info(f"Fetching VMs from Prism Central {self.server}")
         clusters = self.fetch_clusters()
         subnets = self.fetch_subnets()
-        categories = self.fetch_categories() if include_categories else {}
+        categories = self.fetch_categories() if include_categories else None
         datacenter = self.server.split(".")[0]
         vms = []
         for raw in self._list(VMS_PATH):

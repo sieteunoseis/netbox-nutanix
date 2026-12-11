@@ -117,7 +117,10 @@ Map Nutanix category keys to NetBox VM custom fields, and optionally to tags:
 - Tags are created as needed, named `Key: Value`.
 - **Compare** shows a *Categories* row when mapped values or tags differ.
 - Categories are read from `prism/v4.0/config/categories` only when one of the settings is used. If
-  the account can't read categories, a warning is logged and VMs sync without them.
+  the account can't read categories, a warning is logged and mapped fields and tags are left as they
+  are. After turning the feature on, click **Connect & Sync** again so the cached VMs include categories.
+- Tags longer than 100 characters are skipped. If a tag's slug is already used by a differently named
+  tag (e.g. `Env: Prod` vs `Env: prod`), a short hash is added to the slug.
 
 The `eth1` and `Hard disk N` names are the same ones netbox-vcenter-server uses, so VMs moved from
 VMware to Nutanix keep their existing interfaces and disks when updated.
